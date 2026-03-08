@@ -8,6 +8,14 @@ The universal proxy platform.
 
 https://sing-box.sagernet.org
 
+## Maintained additions
+
+This fork tracks the official Sing-box stable branch and keeps the Cedar2025
+extensions required by downstream deployments:
+
+- protocol inbounds can replace their user sets without rebuilding the listener
+- Mieru inbound and outbound support
+
 ## License
 
 ```
