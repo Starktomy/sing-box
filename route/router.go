@@ -47,6 +47,9 @@ type Router struct {
 	ruleSets                     []adapter.RuleSet
 	ruleSetMap                   map[string]adapter.RuleSet
 	ruleSetUpdater               *R.RuleSetUpdater
+	ruleSetUpdaterAccess         sync.Mutex
+	updateRulesAccess            sync.Mutex
+	started                      atomic.Bool
 	processSearcher              process.Searcher
 	processCache                 *freelru.Cache[processCacheKey, processCacheEntry]
 	neighborResolver             adapter.NeighborResolver
@@ -200,7 +203,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, r.logger, r.ruleSets)
 		if r.ruleSetUpdater != nil {
-			scope.Add(r.ruleSetUpdater.Close)
+			scope.Add(r.closeRuleSetUpdater)
 		}
 		r.network.Initialize(r.ruleSets)
 		for _, ruleSet := range r.ruleSets {
@@ -249,6 +252,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		return nil
 	case adapter.StartStateStarted:
+		r.started.Store(true)
 		for _, ruleSet := range r.ruleSets {
 			ruleSet.Cleanup()
 		}
@@ -283,6 +287,9 @@ func (r *Router) updateRuleSetNeedFindProcess() {
 }
 
 func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) error {
+	r.updateRulesAccess.Lock()
+	defer r.updateRulesAccess.Unlock()
+
 	newRules := make([]adapter.Rule, 0, len(rules))
 	for i, options := range rules {
 		rule, err := R.NewRule(r.ctx, r.logger, options, false)
@@ -295,78 +302,107 @@ func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) err
 	newRuleSets := make([]adapter.RuleSet, 0, len(ruleSets))
 	newRuleSetMap := make(map[string]adapter.RuleSet)
 	for i, options := range ruleSets {
-		if _, exists := newRuleSetMap[options.Tag]; exists {
-			return E.New("duplicate rule-set tag: ", options.Tag)
+		for _, tag := range options.Tag {
+			if _, exists := newRuleSetMap[tag]; exists {
+				return E.New("duplicate rule-set tag: ", tag)
+			}
+			ruleSet, err := R.NewRuleSet(r.ctx, r.logger, tag, options)
+			if err != nil {
+				return E.Cause(err, "parse rule-set[", i, "]")
+			}
+			newRuleSets = append(newRuleSets, ruleSet)
+			newRuleSetMap[tag] = ruleSet
 		}
-		ruleSet, err := R.NewRuleSet(r.ctx, r.logger, options)
-		if err != nil {
-			return E.Cause(err, "parse rule-set[", i, "]")
-		}
-		newRuleSets = append(newRuleSets, ruleSet)
-		newRuleSetMap[options.Tag] = ruleSet
 	}
 
-	if r.started {
-		var cacheContext *adapter.HTTPStartContext
-		if len(newRuleSets) > 0 {
-			cacheContext = adapter.NewHTTPStartContext(r.ctx)
-			var ruleSetStartGroup task.Group
-			for i, ruleSet := range newRuleSets {
-				ruleSetInPlace := ruleSet
-				ruleSetStartGroup.Append0(func(ctx context.Context) error {
-					err := ruleSetInPlace.StartContext(ctx, cacheContext)
-					if err != nil {
-						return E.Cause(err, "initialize rule-set[", i, "]")
-					}
-					return nil
-				})
-			}
-			ruleSetStartGroup.Concurrency(5)
-			ruleSetStartGroup.FastFail()
-			err := ruleSetStartGroup.Run(r.ctx)
-			if err != nil {
-				return err
-			}
-		}
-		if cacheContext != nil {
-			cacheContext.Close()
-		}
+	if !r.started.Load() {
+		r.rules = newRules
+		r.ruleSets = newRuleSets
+		r.ruleSetMap = newRuleSetMap
+		r.updateRuleSetNeedFindProcess()
+		return nil
+	}
 
-		for i, rule := range newRules {
-			err := rule.Start()
-			if err != nil {
-				return E.Cause(err, "initialize rule[", i, "]")
-			}
+	closeNew := func() {
+		for _, rule := range newRules {
+			_ = rule.Close()
 		}
 		for _, ruleSet := range newRuleSets {
-			err := ruleSet.PostStart()
-			if err != nil {
-				return E.Cause(err, "post start rule_set[", ruleSet.Name(), "]")
-			}
+			_ = ruleSet.Close()
 		}
-
-		oldRules := r.rules
-		oldRuleSets := r.ruleSets
-
-		r.rules = newRules
-		r.ruleSets = newRuleSets
-		r.ruleSetMap = newRuleSetMap
-
-		r.network.Initialize(r.ruleSets)
-
-		for _, rule := range oldRules {
-			rule.Close()
-		}
-		for _, ruleSet := range oldRuleSets {
-			ruleSet.Close()
-		}
-	} else {
-		r.rules = newRules
-		r.ruleSets = newRuleSets
-		r.ruleSetMap = newRuleSetMap
 	}
 
+	var startContext *adapter.HTTPStartContext
+	if len(newRuleSets) > 0 {
+		startContext = adapter.NewHTTPStartContext()
+		var ruleSetStartGroup task.Group
+		for i, ruleSet := range newRuleSets {
+			ruleSetInPlace := ruleSet
+			ruleSetStartGroup.Append0(func(ctx context.Context) error {
+				err := ruleSetInPlace.StartContext(ctx, startContext)
+				if err != nil {
+					return E.Cause(err, "initialize rule-set[", i, "]")
+				}
+				return nil
+			})
+		}
+		ruleSetStartGroup.Concurrency(5)
+		ruleSetStartGroup.FastFail()
+		if err := ruleSetStartGroup.Run(r.ctx); err != nil {
+			startContext.Close()
+			closeNew()
+			return err
+		}
+		startContext.Close()
+	}
+
+	for i, rule := range newRules {
+		if err := rule.Start(); err != nil {
+			closeNew()
+			return E.Cause(err, "initialize rule[", i, "]")
+		}
+	}
+
+	oldRules := r.rules
+	oldRuleSets := r.ruleSets
+	r.rules = newRules
+	r.ruleSets = newRuleSets
+	r.ruleSetMap = newRuleSetMap
+	r.network.Initialize(r.ruleSets)
+	for _, ruleSet := range newRuleSets {
+		ruleSet.RegisterCallback(func(adapter.RuleSet) {
+			r.updateRuleSetNeedFindProcess()
+		})
+	}
+	r.updateRuleSetNeedFindProcess()
+
+	newUpdater := R.NewRuleSetUpdater(r.ctx, r.logger, r.ruleSets)
+	r.ruleSetUpdaterAccess.Lock()
+	oldUpdater := r.ruleSetUpdater
+	r.ruleSetUpdater = newUpdater
+	r.ruleSetUpdaterAccess.Unlock()
+	if newUpdater != nil {
+		newUpdater.Start()
+	}
+	if oldUpdater != nil {
+		_ = oldUpdater.Close()
+	}
+	for _, rule := range oldRules {
+		_ = rule.Close()
+	}
+	for _, ruleSet := range oldRuleSets {
+		_ = ruleSet.Close()
+	}
 	return nil
+}
+
+func (r *Router) closeRuleSetUpdater() error {
+	r.ruleSetUpdaterAccess.Lock()
+	defer r.ruleSetUpdaterAccess.Unlock()
+	if r.ruleSetUpdater == nil {
+		return nil
+	}
+	return r.ruleSetUpdater.Close()
 }
 
 func (r *Router) NeedFindNeighbor() bool {
