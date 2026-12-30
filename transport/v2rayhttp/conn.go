@@ -130,9 +130,10 @@ func (c *HTTPConn) Upstream() any {
 }
 
 type HTTP2Conn struct {
-	reader  io.Reader
-	writer  io.Writer
-	create  chan struct{}
+	reader     io.Reader
+	writer     io.Writer
+	remoteAddr net.Addr
+	create     chan struct{}
 	err     error
 	cancel  context.CancelFunc
 	onClose func()
@@ -211,6 +212,9 @@ func (c *HTTP2Conn) LocalAddr() net.Addr {
 }
 
 func (c *HTTP2Conn) RemoteAddr() net.Addr {
+	if c.remoteAddr != nil {
+		return c.remoteAddr
+	}
 	return M.Socksaddr{}
 }
 

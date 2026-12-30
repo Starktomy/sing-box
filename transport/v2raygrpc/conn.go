@@ -18,7 +18,8 @@ var _ net.Conn = (*GRPCConn)(nil)
 
 type GRPCConn struct {
 	GunService
-	cache     []byte
+	remoteAddr net.Addr
+	cache      []byte
 	cancel    context.CancelCauseFunc
 	closeOnce sync.Once
 }
@@ -74,6 +75,9 @@ func (c *GRPCConn) LocalAddr() net.Addr {
 }
 
 func (c *GRPCConn) RemoteAddr() net.Addr {
+	if c.remoteAddr != nil {
+		return c.remoteAddr
+	}
 	return M.Socksaddr{}
 }
 

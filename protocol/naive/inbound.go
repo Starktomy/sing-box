@@ -175,7 +175,7 @@ func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			hostPort = request.Host
 		}
 	}
-	source := sHttp.SourceAddress(request)
+	source := M.ParseSocksaddr(request.RemoteAddr).Unwrap()
 	destination := M.ParseSocksaddr(hostPort).Unwrap()
 
 	if hijacker, isHijacker := writer.(http.Hijacker); isHijacker {
@@ -183,6 +183,9 @@ func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		if err != nil {
 			n.badRequest(ctx, request, E.New("hijack failed"))
 			return
+		}
+		if peerAddr := M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap(); peerAddr.IsValid() {
+			source = peerAddr
 		}
 		if cacheLen := reader.Reader.Buffered(); cacheLen > 0 {
 			cache := buf.NewSize(cacheLen)

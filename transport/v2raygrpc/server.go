@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -19,7 +18,6 @@ import (
 	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
-	gM "google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 )
 
@@ -52,21 +50,13 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 }
 
 func (s *Server) Tun(server GunService_TunServer) error {
-	conn := NewGRPCConn(server, nil)
 	var source M.Socksaddr
 	if remotePeer, loaded := peer.FromContext(server.Context()); loaded {
-		source = M.SocksaddrFromNet(remotePeer.Addr)
+		source = M.SocksaddrFromNet(remotePeer.Addr).Unwrap()
 	}
-	if grpcMetadata, loaded := gM.FromIncomingContext(server.Context()); loaded {
-		forwardFrom := strings.Join(grpcMetadata.Get("X-Forwarded-For"), ",")
-		if forwardFrom != "" {
-			for from := range strings.SplitSeq(forwardFrom, ",") {
-				originAddr := M.ParseSocksaddr(from)
-				if originAddr.IsValid() {
-					source = originAddr.Unwrap()
-				}
-			}
-		}
+	conn := NewGRPCConn(server, nil)
+	if grpcConn, ok := conn.(*GRPCConn); ok {
+		grpcConn.remoteAddr = source
 	}
 	done := make(chan struct{})
 	go s.handler.NewConnectionEx(log.ContextWithNewID(s.ctx), conn, source, M.Socksaddr{}, N.OnceClose(func(it error) {

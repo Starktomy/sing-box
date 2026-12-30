@@ -27,6 +27,7 @@ type GunConn struct {
 	reader        *std_bufio.Reader
 	writer        io.Writer
 	flusher       http.Flusher
+	remoteAddr    net.Addr
 	create        chan struct{}
 	err           error
 	cancel        context.CancelFunc
@@ -179,6 +180,9 @@ func (c *GunConn) LocalAddr() net.Addr {
 }
 
 func (c *GunConn) RemoteAddr() net.Addr {
+	if c.remoteAddr != nil {
+		return c.remoteAddr
+	}
 	return M.Socksaddr{}
 }
 
